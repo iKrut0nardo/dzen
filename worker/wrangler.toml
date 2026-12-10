@@ -10,3 +10,6 @@ migrations_dir = "migrations"
 
 [vars]
 SITE_ORIGIN = "https://ikrut0nardo.github.io"
+
+[triggers]
+crons = ["*/15 * * * *"]

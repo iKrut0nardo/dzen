@@ -11,6 +11,9 @@ export default {
   async fetch(request, env, ctx) {
     return handleRequest(request, env, ctx);
   },
+  async scheduled(_controller, env, ctx) {
+    ctx.waitUntil(sendDueReminders(env));
+  },
 };
 
 async function handleRequest(request, env, ctx) {
@@ -23,6 +26,10 @@ async function handleRequest(request, env, ctx) {
 
   if (url.pathname === "/api/health" && request.method === "GET") {
     return json({ ok: true }, 200, corsHeaders);
+  }
+
+  if (url.pathname === "/api/reminders/config" && request.method === "GET") {
+    return json({ smsAvailable: Boolean(env.MESSAGGIO_LOGIN && env.MESSAGGIO_SENDER) }, 200, corsHeaders);
   }
 
   if (url.pathname === "/api/admin/login" && request.method === "POST") {
@@ -145,6 +152,10 @@ async function handleRequest(request, env, ctx) {
 
       const name = normalizeName(body.name);
       const phone = normalizePhone(body.phone);
+      const reminderChannel = String(body.reminderChannel || "none");
+      if (!['none', 'sms'].includes(reminderChannel)) return json({ error: "Выберите доступный способ напоминания." }, 400, corsHeaders);
+      if (reminderChannel === "sms" && (!env.MESSAGGIO_LOGIN || !env.MESSAGGIO_SENDER)) return json({ error: "SMS-напоминания пока не подключены." }, 503, corsHeaders);
+      if (reminderChannel === "sms" && !body.reminderConsent) return json({ error: "Подтвердите согласие на SMS-напоминание." }, 400, corsHeaders);
       const serviceIds = parseServiceIds(Array.isArray(body.serviceIds) ? body.serviceIds.join(",") : "");
       const date = String(body.date || "");
       const time = String(body.time || "");
@@ -167,6 +178,7 @@ async function handleRequest(request, env, ctx) {
       const startMinute = parseTime(time);
       const endMinute = startMinute + selectedSlot.durationMinutes;
       const appointmentId = crypto.randomUUID();
+      const reminderAt = reminderChannel === "sms" ? minskAppointmentEpoch(date, startMinute) - 86400 : null;
       const serviceSnapshot = selectedSlot.services.map((service) => ({
         id: service.id,
         label: service.label,
@@ -174,10 +186,11 @@ async function handleRequest(request, env, ctx) {
       }));
       const statements = [
         env.DB.prepare(`INSERT INTO appointments
-          (id, client_name, phone, local_date, start_minute, end_minute, duration_minutes, services_json, total_price_byn)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          (id, client_name, phone, local_date, start_minute, end_minute, duration_minutes, services_json, total_price_byn,
+           reminder_channel, reminder_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
           .bind(appointmentId, name, phone, date, startMinute, endMinute, selectedSlot.durationMinutes,
-            JSON.stringify(serviceSnapshot), selectedSlot.totalPrice),
+            JSON.stringify(serviceSnapshot), selectedSlot.totalPrice, reminderChannel, reminderAt),
       ];
 
       for (let minute = startMinute; minute < endMinute; minute += SLOT_STEP) {
@@ -273,6 +286,57 @@ function normalizeName(value) {
 function normalizePhone(value) {
   const phone = String(value || "").replace(/[<>\u0000-\u001f]/g, " ").replace(/\s+/g, " ").trim();
   return phone;
+}
+
+async function sendDueReminders(env) {
+  if (!env.MESSAGGIO_LOGIN || !env.MESSAGGIO_SENDER) return;
+  const now = Math.floor(Date.now() / 1000);
+  const result = await env.DB.prepare(`SELECT id, phone, local_date, start_minute
+    FROM appointments WHERE reminder_channel = 'sms'
+    AND reminder_sent_at IS NULL AND reminder_at <= ?
+    AND created_at <= datetime(reminder_at, 'unixepoch')
+    AND strftime('%s', local_date || ' 00:00:00') + start_minute * 60 - 10800 > ?
+    ORDER BY reminder_at LIMIT 50`).bind(now, now).all();
+  for (const appointment of result.results || []) {
+    const claim = await env.DB.prepare(`UPDATE appointments SET reminder_claimed_at = ? WHERE id = ?
+      AND reminder_sent_at IS NULL AND (reminder_claimed_at IS NULL OR reminder_claimed_at < ?) RETURNING id`)
+      .bind(now, appointment.id, now - 900).first();
+    if (!claim) continue;
+    const date = appointment.local_date.split("-").reverse().join(".");
+    const time = formatTime(Number(appointment.start_minute));
+    try {
+      await sendMessaggioSms(env, appointment.phone,
+        `DZEN: запись завтра, ${date} в ${time}. До встречи!`, appointment.id);
+      await env.DB.prepare("UPDATE appointments SET reminder_sent_at = CURRENT_TIMESTAMP WHERE id = ?").bind(appointment.id).run();
+    } catch (error) {
+      console.error("SMS reminder delivery failed", appointment.id, error);
+    }
+  }
+}
+
+async function sendMessaggioSms(env, phone, text, appointmentId) {
+  const response = await fetch("https://msg.messaggio.com/api/v1/send", {
+    method: "POST",
+    headers: {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "Messaggio-Login": env.MESSAGGIO_LOGIN,
+    },
+    body: JSON.stringify({
+      recipients: [{ phone: String(phone).replace(/\D/g, "") }],
+      channels: ["sms"],
+      options: { external_id: `dzen-reminder-${appointmentId}` },
+      sms: { from: env.MESSAGGIO_SENDER, content: [{ type: "text", text }] },
+    }),
+  });
+  if (!response.ok) throw new Error(`Messaggio returned ${response.status}`);
+  const result = await response.json();
+  if (result.error || result.errors?.length || result.status === "error") throw new Error("Messaggio did not accept SMS");
+}
+
+function minskAppointmentEpoch(date, startMinute) {
+  const [year, month, day] = date.split("-").map(Number);
+  return Math.floor((Date.UTC(year, month - 1, day, 0, startMinute) - 3 * 60 * 60 * 1000) / 1000);
 }
 
 function isValidDate(value) {
