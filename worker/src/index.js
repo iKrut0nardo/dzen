@@ -39,15 +39,37 @@ async function handleRequest(request, env, ctx) {
       if (String(body.password || "").length > 256) return json({ error: "Неверный пароль." }, 401, corsHeaders);
       const ip = request.headers.get("CF-Connecting-IP") || "unknown";
       if (!(await allowBookingAttempt(env.DB, `admin:${ip}`))) return json({ error: "Слишком много попыток входа. Подождите минуту." }, 429, corsHeaders);
-      if (!constantTimeEqual(String(body.password || ""), env.ADMIN_PASSWORD)) return json({ error: "Неверный пароль." }, 401, corsHeaders);
-      const token = await createAdminToken(env.ADMIN_SESSION_SECRET);
+      const credentials = await env.DB.prepare("SELECT password_salt, password_hash, session_version FROM admin_credentials WHERE id = 1").first();
+      const passwordValid = credentials?.password_hash
+        ? await verifyPassword(String(body.password || ""), credentials.password_salt, credentials.password_hash)
+        : constantTimeEqual(String(body.password || ""), env.ADMIN_PASSWORD);
+      if (!passwordValid) return json({ error: "Неверный пароль." }, 401, corsHeaders);
+      const token = await createAdminToken(env.ADMIN_SESSION_SECRET, Number(credentials?.session_version || 0));
       return json({ ok: true, token }, 200, corsHeaders);
     } catch (_error) { return json({ error: "Не удалось выполнить вход." }, 400, corsHeaders); }
   }
 
   if (url.pathname.startsWith("/api/admin/")) {
-    if (!(await verifyAdminToken(request, env.ADMIN_SESSION_SECRET))) return json({ error: "Требуется вход администратора." }, 401, corsHeaders);
+    if (!(await verifyAdminToken(request, env.ADMIN_SESSION_SECRET, env.DB))) return json({ error: "Требуется вход администратора." }, 401, corsHeaders);
     try {
+      if (url.pathname === "/api/admin/password" && request.method === "POST") {
+        const body = await request.json();
+        const currentPassword = String(body.currentPassword || "");
+        const newPassword = String(body.newPassword || "");
+        if (newPassword.length < 12 || newPassword.length > 256) return json({ error: "Новый пароль должен содержать от 12 до 256 символов." }, 400, corsHeaders);
+        const credentials = await env.DB.prepare("SELECT password_salt, password_hash FROM admin_credentials WHERE id = 1").first();
+        const currentValid = credentials?.password_hash
+          ? await verifyPassword(currentPassword, credentials.password_salt, credentials.password_hash)
+          : constantTimeEqual(currentPassword, env.ADMIN_PASSWORD || "");
+        if (!currentValid) return json({ error: "Текущий пароль указан неверно." }, 400, corsHeaders);
+        if (constantTimeEqual(currentPassword, newPassword)) return json({ error: "Новый пароль должен отличаться от текущего." }, 400, corsHeaders);
+        const { salt, hash } = await hashPassword(newPassword);
+        await env.DB.prepare(`INSERT INTO admin_credentials (id, password_salt, password_hash, session_version)
+          VALUES (1, ?, ?, 1) ON CONFLICT(id) DO UPDATE SET password_salt = excluded.password_salt,
+          password_hash = excluded.password_hash, session_version = admin_credentials.session_version + 1`)
+          .bind(salt, hash).run();
+        return json({ ok: true }, 200, corsHeaders);
+      }
       if (url.pathname === "/api/admin/bookings" && request.method === "GET") {
         const result = await env.DB.prepare("SELECT * FROM appointments ORDER BY local_date DESC, start_minute DESC LIMIT 500").all();
         return json({ bookings: (result.results || []).map((row) => ({ id: row.id, name: row.client_name, phone: row.phone, date: row.local_date, time: formatTime(Number(row.start_minute)), duration: Number(row.duration_minutes), total: Number(row.total_price_byn), services: JSON.parse(row.services_json) })) }, 200, corsHeaders);
@@ -244,18 +266,41 @@ async function hmac(secret, value) {
   return [...new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(value)))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-async function createAdminToken(secret) {
-  const payload = btoa(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 43200 }));
+const PASSWORD_ITERATIONS = 120000;
+
+function toHex(bytes) {
+  return [...new Uint8Array(bytes)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function hashPassword(password, salt = toHex(crypto.getRandomValues(new Uint8Array(16)))) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: new TextEncoder().encode(salt), iterations: PASSWORD_ITERATIONS }, key, 256);
+  return { salt, hash: toHex(bits) };
+}
+
+async function verifyPassword(password, salt, expectedHash) {
+  if (!salt || !expectedHash) return false;
+  const result = await hashPassword(password, salt);
+  return constantTimeEqual(result.hash, expectedHash);
+}
+
+async function createAdminToken(secret, version = 0) {
+  const payload = btoa(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 43200, ver: version }));
   return `${payload}.${await hmac(secret, payload)}`;
 }
 
-async function verifyAdminToken(request, secret) {
+async function verifyAdminToken(request, secret, db) {
   if (!secret) return false;
   const match = /^Bearer (.+)$/.exec(request.headers.get("Authorization") || "");
   if (!match) return false;
   const [payload, signature] = match[1].split(".");
   if (!payload || !signature || !constantTimeEqual(signature, await hmac(secret, payload))) return false;
-  try { return JSON.parse(atob(payload)).exp > Math.floor(Date.now() / 1000); } catch (_error) { return false; }
+  try {
+    const claims = JSON.parse(atob(payload));
+    if (claims.exp <= Math.floor(Date.now() / 1000)) return false;
+    const credentials = await db.prepare("SELECT session_version FROM admin_credentials WHERE id = 1").first();
+    return Number(claims.ver || 0) === Number(credentials?.session_version || 0);
+  } catch (_error) { return false; }
 }
 
 function validWindows(windows) {
