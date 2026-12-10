@@ -231,15 +231,15 @@ nav{display:none}
 <form id="booking-form">
 <label>Имя<input name="name" required autocomplete="given-name" maxlength="80" placeholder="Анна"></label>
 <label>Телефон<input name="phone" type="tel" required autocomplete="tel" maxlength="32" placeholder="+375 29 000-00-00"></label>
-<label class="consent"><input name="consent" type="checkbox" required><span>Согласен(а) на обработку имени, телефона и данных записи в базе DZEN на Cloudflare и передачу их администратору в Telegram для организации визита.</span></label>
+<label class="consent"><input name="consent" type="checkbox" required><span>Согласен(а) на обработку имени, телефона и данных записи в базе DZEN для организации визита и отправки напоминания.</span></label>
 <label class="hp" aria-hidden="true">Не заполняйте это поле<input name="website" tabindex="-1" autocomplete="off"></label>
 <p class="er" id="booking-error" role="alert"></p>
 <button class="btn f" id="booking-submit" type="submit" disabled>Записаться</button>
 </form>
-<div class="booking-success" id="booking-success" role="status"><p class="hand" style="font-size:1.4rem">запись создана</p><p>Свободное время забронировано. Администратор получил уведомление в Telegram.</p></div>
+<div class="booking-success" id="booking-success" role="status"><p class="hand" style="font-size:1.4rem">запись создана</p><p>Данные визита сохранены.</p></div>
 </div></div></div></section>
 </main>
-<footer><span class="logo" style="font-size:1.2rem">DZEN</span><a href="https://www.instagram.com/nata__dzen/" target="_blank" rel="noopener">@nata__dzen</a></footer>
+<footer><span class="logo" style="font-size:1.2rem">DZEN</span><a href="https://www.instagram.com/nata__dzen/" target="_blank" rel="noopener">@nata__dzen</a><a href="./admin.html">Вход администратора</a></footer>
 
 <script>
 var k=0;document.querySelectorAll('[data-split]').forEach(function(el){var t=el.textContent;el.textContent='';for(var j=0;j<t.length;j++){var s=document.createElement('span');s.className='ch';s.setAttribute('aria-hidden','true');s.style.setProperty('--k',k++);s.textContent=t[j];el.appendChild(s)}});
@@ -257,6 +257,7 @@ statusEl=document.getElementById('booking-status'),errorEl=document.getElementBy
 daysEl=document.getElementById('booking-days'),timesEl=document.getElementById('booking-times'),
 monthLabel=document.getElementById('month-label'),prevMonth=document.getElementById('month-prev'),nextMonth=document.getElementById('month-next'),
 form=document.getElementById('booking-form'),submitButton=document.getElementById('booking-submit'),successBox=document.getElementById('booking-success');
+if(apiBase)fetch(apiBase+'/api/services').then(function(response){return response.json()}).then(function(data){(data.services||[]).forEach(function(service){(serviceRows.get(service.id)||[]).forEach(function(row){var price=row.querySelector('.price');if(price)price.textContent=Number(service.price).toLocaleString('ru-RU')+' р';row.dataset.p=String(service.price);row.hidden=!service.active;var durationLabel=Array.from(row.querySelectorAll('small')).find(function(el){return /~|\d+\s*(ч|мин)/.test(el.textContent)});if(durationLabel){if(Number(service.duration)>0){var h=Math.floor(Number(service.duration)/60),m=Number(service.duration)%60;durationLabel.textContent='[~'+(h?h+'ч':'')+(h&&m?' ':'')+(m?m+'мин':'')+']'}else durationLabel.remove()}});if(selected.has(service.id))selected.get(service.id).price=Number(service.price)});serviceRows.forEach(function(rows,id){var service=(data.services||[]).find(function(item){return item.id===id});if(service&&!service.active&&selected.has(id))unselectService(id)});buildSum();updateBookingButton()}).catch(function(){});
 var selectedDate='',selectedTime='',slotsByDate={},availableDates=[],availabilityRequest=0,
 minskDate=currentMinskDate(),calendarMonth=minskDate.slice(0,7),
 bundleConflicts={'package-last-hope':['haircut','last-hope'],'package-care-peel':['haircut','milk-shake','maraes-color-care','anti-hair-loss','scalp-peel'],'package-premium':['haircut','premium-max']};
@@ -269,7 +270,7 @@ var t=r.dataset.n||r.firstElementChild.textContent.replace(/\[.*?\]/g,'').replac
 if(/^(extra|bonus)$/.test(t)&&pp)t+=' — '+pp.textContent;
 r.dataset.n=t;r.dataset.p=m[1].replace(/\s/g,'');r.setAttribute('role','checkbox');r.setAttribute('aria-checked','false');
 if(!serviceRows.has(id))serviceRows.set(id,[]);serviceRows.get(id).push(r);
-r.onclick=function(){toggleService(id)};r.onkeydown=function(e){if(e.key===' '||e.key==='Enter'){e.preventDefault();toggleService(id)}};
+r.onclick=function(){if(r.hidden||r.getAttribute('aria-disabled')==='true')return;toggleService(id)};r.onkeydown=function(e){if(e.key===' '||e.key==='Enter'){e.preventDefault();if(!r.hidden&&r.getAttribute('aria-disabled')!=='true')toggleService(id)}};
 });
 function toggleService(id){
 var rows=serviceRows.get(id)||[];
@@ -340,7 +341,7 @@ submitButton.disabled=true;submitButton.textContent='Отправляем…';
 try{
 var response=await fetch(apiBase+'/api/bookings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:form.elements.name.value,phone:form.elements.phone.value,serviceIds:Array.from(selected.keys()),date:selectedDate,time:selectedTime,consent:form.elements.consent.checked,website:form.elements.website.value})});
 var data=await response.json();if(!response.ok)throw new Error(data.error||'Не удалось создать запись.');
-form.hidden=true;successBox.classList.add('show');statusEl.textContent=data.notificationPending?'Запись создана. Уведомление администратору будет отправлено повторно.':'Запись создана, администратор получил уведомление.';
+form.hidden=true;successBox.classList.add('show');statusEl.textContent='Запись создана.';
 selected.clear();serviceRows.forEach(function(rows){rows.forEach(function(row){row.classList.remove('sel');row.setAttribute('aria-checked','false')})});
 selectedDate='';selectedTime='';buildSum();updateBookingButton();bar.classList.remove('show');bar.inert=true;
 }catch(error){errorEl.textContent=error.message||'Произошла ошибка. Попробуйте ещё раз.';if(/занят|время/i.test(error.message||'')){selectedDate='';selectedTime='';loadAvailability()}}

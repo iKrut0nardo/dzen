@@ -1,4 +1,3 @@
-const DAY_NAMES = ["Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"];
 const SLOT_STEP = 15;
 const MAX_BOOKING_DAYS = 60;
 const MAX_BOOKING_MINUTES = 480;
@@ -12,9 +11,6 @@ export default {
   async fetch(request, env, ctx) {
     return handleRequest(request, env, ctx);
   },
-  async scheduled(_controller, env, ctx) {
-    ctx.waitUntil(retryNotifications(env));
-  },
 };
 
 async function handleRequest(request, env, ctx) {
@@ -27,6 +23,73 @@ async function handleRequest(request, env, ctx) {
 
   if (url.pathname === "/api/health" && request.method === "GET") {
     return json({ ok: true }, 200, corsHeaders);
+  }
+
+  if (url.pathname === "/api/admin/login" && request.method === "POST") {
+    try {
+      const body = await request.json();
+      if (!env.ADMIN_PASSWORD || !env.ADMIN_SESSION_SECRET) return json({ error: "Вход администратора не настроен." }, 503, corsHeaders);
+      if (String(body.password || "").length > 256) return json({ error: "Неверный пароль." }, 401, corsHeaders);
+      const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+      if (!(await allowBookingAttempt(env.DB, `admin:${ip}`))) return json({ error: "Слишком много попыток входа. Подождите минуту." }, 429, corsHeaders);
+      if (!constantTimeEqual(String(body.password || ""), env.ADMIN_PASSWORD)) return json({ error: "Неверный пароль." }, 401, corsHeaders);
+      const token = await createAdminToken(env.ADMIN_SESSION_SECRET);
+      return json({ ok: true, token }, 200, corsHeaders);
+    } catch (_error) { return json({ error: "Не удалось выполнить вход." }, 400, corsHeaders); }
+  }
+
+  if (url.pathname.startsWith("/api/admin/")) {
+    if (!(await verifyAdminToken(request, env.ADMIN_SESSION_SECRET))) return json({ error: "Требуется вход администратора." }, 401, corsHeaders);
+    try {
+      if (url.pathname === "/api/admin/bookings" && request.method === "GET") {
+        const result = await env.DB.prepare("SELECT * FROM appointments ORDER BY local_date DESC, start_minute DESC LIMIT 500").all();
+        return json({ bookings: (result.results || []).map((row) => ({ id: row.id, name: row.client_name, phone: row.phone, date: row.local_date, time: formatTime(Number(row.start_minute)), duration: Number(row.duration_minutes), total: Number(row.total_price_byn), services: JSON.parse(row.services_json) })) }, 200, corsHeaders);
+      }
+      if (url.pathname === "/api/admin/bookings" && request.method === "DELETE") {
+        const id = url.searchParams.get("id") || "";
+        await env.DB.batch([
+          env.DB.prepare("DELETE FROM appointment_slots WHERE appointment_id = ?").bind(id),
+          env.DB.prepare("DELETE FROM appointments WHERE id = ?").bind(id),
+        ]);
+        return json({ ok: true }, 200, corsHeaders);
+      }
+      if (url.pathname === "/api/admin/schedule" && request.method === "GET") {
+        const [weekly, overrides] = await Promise.all([
+          env.DB.prepare("SELECT weekday, windows_json FROM weekly_schedule ORDER BY weekday").all(),
+          env.DB.prepare("SELECT local_date, windows_json FROM date_overrides WHERE local_date >= ? ORDER BY local_date LIMIT 60").bind(minskNow().date).all(),
+        ]);
+        return json({ weekly: (weekly.results || []).map((row) => ({ weekday: Number(row.weekday), windows: parseWindows(row.windows_json) })), overrides: (overrides.results || []).map((row) => ({ date: row.local_date, windows: parseWindows(row.windows_json) })) }, 200, corsHeaders);
+      }
+      if (url.pathname === "/api/admin/schedule" && request.method === "PUT") {
+        const body = await request.json();
+        const weekday = Number(body.weekday);
+        if (!Number.isInteger(weekday) || weekday < 0 || weekday > 6 || !validWindows(body.windows)) return json({ error: "Проверьте день и интервалы времени." }, 400, corsHeaders);
+        await env.DB.prepare("INSERT INTO weekly_schedule (weekday, windows_json) VALUES (?, ?) ON CONFLICT(weekday) DO UPDATE SET windows_json = excluded.windows_json").bind(weekday, JSON.stringify(body.windows)).run();
+        return json({ ok: true }, 200, corsHeaders);
+      }
+      if (url.pathname === "/api/admin/override" && request.method === "PUT") {
+        const body = await request.json();
+        if (!isValidDate(String(body.date || "")) || !validWindows(body.windows)) return json({ error: "Проверьте дату и интервалы времени." }, 400, corsHeaders);
+        await env.DB.prepare("INSERT INTO date_overrides (local_date, windows_json, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT(local_date) DO UPDATE SET windows_json = excluded.windows_json, updated_at = CURRENT_TIMESTAMP").bind(body.date, JSON.stringify(body.windows)).run();
+        return json({ ok: true }, 200, corsHeaders);
+      }
+      if (url.pathname === "/api/admin/services" && request.method === "GET") {
+        const result = await env.DB.prepare("SELECT id, label, price_byn AS price, duration_minutes AS duration, active FROM services ORDER BY sort_order").all();
+        return json({ services: result.results || [] }, 200, corsHeaders);
+      }
+      if (url.pathname === "/api/admin/services" && request.method === "PUT") {
+        const body = await request.json();
+        if (!/^[a-z0-9-]{1,40}$/.test(String(body.id || "")) || !Number.isInteger(body.price) || body.price < 0 || !Number.isInteger(body.duration) || body.duration < 0 || body.duration > MAX_BOOKING_MINUTES || ![0, 1].includes(body.active)) return json({ error: "Проверьте цену, длительность и статус услуги." }, 400, corsHeaders);
+        await env.DB.prepare("UPDATE services SET price_byn = ?, duration_minutes = ?, active = ? WHERE id = ?").bind(body.price, body.duration, body.active, body.id).run();
+        return json({ ok: true }, 200, corsHeaders);
+      }
+    } catch (error) { return json({ error: error.message || "Ошибка панели администратора." }, 400, corsHeaders); }
+    return json({ error: "Not found" }, 404, corsHeaders);
+  }
+
+  if (url.pathname === "/api/services" && request.method === "GET") {
+    const result = await env.DB.prepare("SELECT id, price_byn AS price, duration_minutes AS duration, active FROM services").all();
+    return json({ services: result.results || [] }, 200, corsHeaders);
   }
 
   if (url.pathname === "/api/availability" && request.method === "GET") {
@@ -61,10 +124,6 @@ async function handleRequest(request, env, ctx) {
       if (!name || name.length < 2 || name.length > 80) return json({ error: "Укажите имя длиной от 2 до 80 символов." }, 400, corsHeaders);
       if (!phone || phone.replace(/\D/g, "").length < 7 || phone.length > 32) return json({ error: "Проверьте номер телефона." }, 400, corsHeaders);
       if (!isValidDate(date) || !/^\d{2}:\d{2}$/.test(time)) return json({ error: "Выберите дату и время из календаря." }, 400, corsHeaders);
-      if (!env.TELEGRAM_BOT_TOKEN || !env.ADMIN_TELEGRAM_ID) {
-        return json({ error: "Система записи ещё не настроена администратором." }, 503, corsHeaders);
-      }
-
       const ip = request.headers.get("CF-Connecting-IP") || "unknown";
       if (!(await allowBookingAttempt(env.DB, ip))) {
         return json({ error: "Слишком много попыток. Подождите минуту и попробуйте снова." }, 429, corsHeaders);
@@ -98,10 +157,6 @@ async function handleRequest(request, env, ctx) {
           .bind(date, minute, appointmentId));
       }
 
-      statements.push(env.DB.prepare(`INSERT INTO notification_outbox (id, appointment_id, deliver_after)
-        VALUES (?, ?, ?)`)
-        .bind(appointmentId, appointmentId, Math.floor(Date.now() / 1000)));
-
       try {
         await env.DB.batch(statements);
       } catch (error) {
@@ -111,47 +166,11 @@ async function handleRequest(request, env, ctx) {
         throw error;
       }
 
-      const appointment = {
-        id: appointmentId,
-        name,
-        phone,
-        date,
-        startMinute,
-        endMinute,
-        durationMinutes: selectedSlot.durationMinutes,
-        totalPrice: selectedSlot.totalPrice,
-        services: serviceSnapshot,
-      };
-      let notificationPending = false;
-      try {
-        await sendNewBooking(env, appointment);
-        await env.DB.prepare("UPDATE notification_outbox SET delivered_at = CURRENT_TIMESTAMP WHERE id = ?")
-          .bind(appointmentId).run();
-      } catch (_error) {
-        notificationPending = true;
-        await env.DB.prepare(`UPDATE notification_outbox
-          SET attempts = attempts + 1, deliver_after = ? WHERE id = ?`)
-          .bind(Math.floor(Date.now() / 1000) + 300, appointmentId).run();
-      }
-
-      return json({ ok: true, notificationPending }, 201, corsHeaders);
+      return json({ ok: true }, 201, corsHeaders);
     } catch (error) {
       const status = error instanceof SyntaxError ? 400 : 400;
       return json({ error: error.message || "Не удалось сохранить запись." }, status, corsHeaders);
     }
-  }
-
-  if (url.pathname === "/telegram/webhook" && request.method === "POST") {
-    const suppliedSecret = request.headers.get("X-Telegram-Bot-Api-Secret-Token") || "";
-    if (!env.TELEGRAM_WEBHOOK_SECRET || suppliedSecret !== env.TELEGRAM_WEBHOOK_SECRET) {
-      return new Response("Unauthorized", { status: 401 });
-    }
-    if (!env.TELEGRAM_BOT_TOKEN || !env.ADMIN_TELEGRAM_ID) {
-      return new Response("Bot is not configured", { status: 503 });
-    }
-    const update = await request.json();
-    ctx.waitUntil(handleTelegramUpdate(update, env));
-    return new Response("ok");
   }
 
   return json({ error: "Not found" }, 404, corsHeaders);
@@ -162,12 +181,48 @@ function getCorsHeaders(request, env) {
   const allowed = !env.SITE_ORIGIN || origin === env.SITE_ORIGIN;
   return {
     "Access-Control-Allow-Origin": allowed ? (origin || env.SITE_ORIGIN || "*") : "null",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
     "Access-Control-Max-Age": "86400",
     "Vary": "Origin",
     "Content-Type": "application/json; charset=utf-8",
   };
+}
+
+function constantTimeEqual(left, right) {
+  const a = new TextEncoder().encode(left), b = new TextEncoder().encode(right);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) diff |= (a[i] || 0) ^ (b[i] || 0);
+  return diff === 0;
+}
+
+async function hmac(secret, value) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return [...new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(value)))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function createAdminToken(secret) {
+  const payload = btoa(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 43200 }));
+  return `${payload}.${await hmac(secret, payload)}`;
+}
+
+async function verifyAdminToken(request, secret) {
+  if (!secret) return false;
+  const match = /^Bearer (.+)$/.exec(request.headers.get("Authorization") || "");
+  if (!match) return false;
+  const [payload, signature] = match[1].split(".");
+  if (!payload || !signature || !constantTimeEqual(signature, await hmac(secret, payload))) return false;
+  try { return JSON.parse(atob(payload)).exp > Math.floor(Date.now() / 1000); } catch (_error) { return false; }
+}
+
+function validWindows(windows) {
+  if (!Array.isArray(windows) || windows.length > 4) return false;
+  let end = -1;
+  for (const item of windows) {
+    if (!Number.isInteger(item.start) || !Number.isInteger(item.end) || item.start < 0 || item.end > 1440 || item.start >= item.end || item.start % SLOT_STEP || item.end % SLOT_STEP || item.start < end) return false;
+    end = item.end;
+  }
+  return true;
 }
 
 function json(body, status = 200, headers = {}) {
@@ -393,331 +448,3 @@ async function allowBookingAttempt(db, ip) {
   return Number(row?.request_count || 1) <= 6;
 }
 
-async function telegram(env, method, payload) {
-  const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  const result = await response.json();
-  if (!response.ok || !result.ok) throw new Error(result.description || `Telegram ${method} failed`);
-  return result.result;
-}
-
-function escapeHtml(value) {
-  return String(value).replace(/[&<>"']/g, (character) => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-  })[character]);
-}
-
-function money(value) {
-  return `${Number(value).toLocaleString("ru-RU")} р`;
-}
-
-function formatDate(date) {
-  const [year, month, day] = date.split("-");
-  return `${day}.${month}.${year}`;
-}
-
-async function sendNewBooking(env, booking) {
-  const services = booking.services.map((service) => `• ${escapeHtml(service.label)} — ${money(service.price)}`).join("\n");
-  const text = `🆕 <b>Новая запись</b>\n\n<b>${escapeHtml(formatDate(booking.date))} в ${formatTime(booking.startMinute)}</b>\nКлиент: ${escapeHtml(booking.name)}\nТелефон: ${escapeHtml(booking.phone)}\n\n${services}\n\nИтого: <b>${money(booking.totalPrice)}</b>\nДлительность: ${booking.durationMinutes} мин`;
-  await telegram(env, "sendMessage", {
-    chat_id: env.ADMIN_TELEGRAM_ID,
-    text,
-    parse_mode: "HTML",
-    reply_markup: { inline_keyboard: [[{ text: "📋 Открыть меню записей", callback_data: "menu:bookings:0" }]] },
-  });
-}
-
-async function retryNotifications(env) {
-  const now = Math.floor(Date.now() / 1000);
-  const result = await env.DB.prepare(`SELECT n.id, n.attempts, a.id AS appointment_id, a.client_name,
-    a.phone, a.local_date, a.start_minute, a.end_minute, a.duration_minutes, a.services_json, a.total_price_byn
-    FROM notification_outbox n JOIN appointments a ON a.id = n.appointment_id
-    WHERE n.delivered_at IS NULL AND n.deliver_after <= ? ORDER BY n.deliver_after LIMIT 10`)
-    .bind(now).all();
-
-  for (const row of result.results || []) {
-    try {
-      await sendNewBooking(env, {
-        id: row.appointment_id,
-        name: row.client_name,
-        phone: row.phone,
-        date: row.local_date,
-        startMinute: Number(row.start_minute),
-        endMinute: Number(row.end_minute),
-        durationMinutes: Number(row.duration_minutes),
-        services: JSON.parse(row.services_json),
-        totalPrice: Number(row.total_price_byn),
-      });
-      await env.DB.prepare("UPDATE notification_outbox SET delivered_at = CURRENT_TIMESTAMP WHERE id = ?")
-        .bind(row.id).run();
-    } catch (_error) {
-      const attempts = Number(row.attempts) + 1;
-      const delay = attempts > 8 ? 86400 : Math.min(300 * (2 ** Math.min(attempts, 4)), 3600);
-      await env.DB.prepare("UPDATE notification_outbox SET attempts = ?, deliver_after = ? WHERE id = ?")
-        .bind(attempts, now + delay, row.id).run();
-    }
-  }
-}
-
-async function sendAdmin(env, chatId, text, replyMarkup) {
-  return telegram(env, "sendMessage", {
-    chat_id: chatId,
-    text,
-    parse_mode: "HTML",
-    ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
-  });
-}
-
-function mainMenu() {
-  return { inline_keyboard: [
-    [{ text: "📋 Записи", callback_data: "menu:bookings:0" }, { text: "📅 Сегодня", callback_data: "menu:today" }],
-    [{ text: "⚙️ Рабочий график", callback_data: "menu:schedule" }],
-    [{ text: "✂️ Длительность услуг", callback_data: "menu:services" }],
-  ] };
-}
-
-async function handleTelegramUpdate(update, env) {
-  if (update.callback_query) {
-    const query = update.callback_query;
-    if (String(query.from?.id) !== String(env.ADMIN_TELEGRAM_ID) || query.message?.chat?.type !== "private") return;
-    await telegram(env, "answerCallbackQuery", { callback_query_id: query.id }).catch(() => {});
-    await handleAdminCallback(query, env);
-    return;
-  }
-
-  const message = update.message;
-  if (!message || String(message.from?.id) !== String(env.ADMIN_TELEGRAM_ID) || message.chat?.type !== "private") return;
-  if (message.text) await handleAdminMessage(message, env);
-}
-
-async function handleAdminCallback(query, env) {
-  const chatId = query.message.chat.id;
-  const data = String(query.data || "");
-
-  if (data === "menu" || data === "menu:home") {
-    await sendAdmin(env, chatId, "<b>DZEN · управление записями</b>\nВыберите раздел:", mainMenu());
-  } else if (data.startsWith("menu:bookings:")) {
-    const page = Number(data.split(":")[2]) || 0;
-    await showBookings(env, chatId, page);
-  } else if (data === "menu:today") {
-    await showBookings(env, chatId, 0, true);
-  } else if (data === "menu:schedule") {
-    await showSchedule(env, chatId);
-  } else if (data === "menu:services") {
-    await showServices(env, chatId);
-  } else if (data.startsWith("day:")) {
-    const weekday = Number(data.split(":")[1]);
-    if (weekday >= 0 && weekday <= 6) {
-      await saveAdminState(env.DB, env.ADMIN_TELEGRAM_ID, "weekday", { weekday });
-      await sendAdmin(env, chatId, `Укажите часы для <b>${DAY_NAMES[weekday]}</b>:\n<code>09:00-13:00, 14:00-18:00</code>\nИли напишите <code>выходной</code>. Интервалы задаются с шагом 15 минут.`);
-    }
-  } else if (data === "schedule:override") {
-    await saveAdminState(env.DB, env.ADMIN_TELEGRAM_ID, "override", {});
-    await sendAdmin(env, chatId, `Особый день:\n<code>2026-12-25 выходной</code>\nили <code>2026-12-25 10:00-15:00</code>\nСбросить настройку даты: <code>2026-12-25 сброс</code>.`);
-  } else if (data.startsWith("service:")) {
-    const serviceId = data.slice("service:".length);
-    const service = await env.DB.prepare("SELECT id, label, duration_minutes FROM services WHERE id = ?")
-      .bind(serviceId).first();
-    if (service) {
-      await saveAdminState(env.DB, env.ADMIN_TELEGRAM_ID, "service", { serviceId });
-      await sendAdmin(env, chatId, `Длительность для <b>${escapeHtml(service.label)}</b> в минутах.\nДля услуги без заданного времени укажите число минут. Для дополнительной услуги 0 означает без дополнительного времени; чтобы отключить услугу, напишите <code>выкл</code>. Сейчас: ${Number(service.duration_minutes)} мин.`);
-    }
-  } else if (data.startsWith("delete:")) {
-    const id = data.slice("delete:".length);
-    const booking = await getBooking(env.DB, id);
-    if (booking) {
-      await sendAdmin(env, chatId, `Удалить запись <b>${formatDate(booking.local_date)} в ${formatTime(Number(booking.start_minute))}</b> — ${escapeHtml(booking.client_name)}?`, {
-        inline_keyboard: [[{ text: "Да, удалить", callback_data: `delete-yes:${id}` }, { text: "Отмена", callback_data: "menu:bookings:0" }]],
-      });
-    }
-  } else if (data.startsWith("delete-yes:")) {
-    const id = data.slice("delete-yes:".length);
-    await env.DB.batch([
-      env.DB.prepare("DELETE FROM appointment_slots WHERE appointment_id = ?").bind(id),
-      env.DB.prepare("DELETE FROM notification_outbox WHERE appointment_id = ?").bind(id),
-      env.DB.prepare("DELETE FROM appointments WHERE id = ?").bind(id),
-    ]);
-    await sendAdmin(env, chatId, "Запись удалена, время снова доступно для бронирования.", mainMenu());
-  }
-}
-
-async function showBookings(env, chatId, page = 0, todayOnly = false) {
-  const today = minskNow().date;
-  const offset = Math.max(0, page) * 8;
-  const query = todayOnly
-    ? env.DB.prepare(`SELECT * FROM appointments WHERE local_date = ? ORDER BY start_minute LIMIT 8 OFFSET ?`).bind(today, offset)
-    : env.DB.prepare(`SELECT * FROM appointments ORDER BY local_date DESC, start_minute DESC LIMIT 8 OFFSET ?`).bind(offset);
-  const result = await query.all();
-  const rows = result.results || [];
-  await sendAdmin(env, chatId, todayOnly ? `<b>Записи на ${formatDate(today)}</b>` : "<b>Все записи · сначала новые</b>");
-  if (!rows.length) {
-    await sendAdmin(env, chatId, "Записей нет.", mainMenu());
-    return;
-  }
-  for (const booking of rows) {
-    const services = JSON.parse(booking.services_json).map((item) => escapeHtml(item.label)).join(", ");
-    const text = `🗓 <b>${formatDate(booking.local_date)} · ${formatTime(Number(booking.start_minute))}</b>\n${escapeHtml(booking.client_name)} · ${escapeHtml(booking.phone)}\n${services}\n${money(booking.total_price_byn)} · ${booking.duration_minutes} мин`;
-    await sendAdmin(env, chatId, text, { inline_keyboard: [[{ text: "🗑 Удалить запись", callback_data: `delete:${booking.id}` }]] });
-  }
-  const controls = [];
-  if (page > 0) controls.push({ text: "← Новее", callback_data: `menu:bookings:${page - 1}` });
-  if (rows.length === 8) controls.push({ text: "Старее →", callback_data: `menu:bookings:${page + 1}` });
-  if (controls.length) await sendAdmin(env, chatId, "Страницы записей:", { inline_keyboard: [controls] });
-  await sendAdmin(env, chatId, "Меню:", mainMenu());
-}
-
-async function showSchedule(env, chatId) {
-  const result = await env.DB.prepare("SELECT weekday, windows_json FROM weekly_schedule ORDER BY weekday").all();
-  const rows = result.results || [];
-  const lines = rows.map((row) => {
-    const windows = parseWindows(row.windows_json).map((window) => `${formatTime(window.start)}–${formatTime(window.end)}`).join(", ") || "выходной";
-    return `${DAY_NAMES[Number(row.weekday)]}: ${windows}`;
-  });
-  const overrides = await env.DB.prepare("SELECT local_date, windows_json FROM date_overrides WHERE local_date >= ? ORDER BY local_date LIMIT 10")
-    .bind(minskNow().date).all();
-  const exceptionLines = (overrides.results || []).map((row) => {
-    const windows = parseWindows(row.windows_json).map((window) => `${formatTime(window.start)}–${formatTime(window.end)}`).join(", ") || "выходной";
-    return `${formatDate(row.local_date)}: ${windows}`;
-  });
-  const text = `<b>Рабочий график · Europe/Minsk</b>\n${lines.join("\n")}\n\n<b>Ближайшие особые дни</b>\n${exceptionLines.join("\n") || "Пока не заданы"}`;
-  const buttons = rows.map((row) => [{ text: `${DAY_NAMES[Number(row.weekday)]} · ${parseWindows(row.windows_json).map((window) => `${formatTime(window.start)}-${formatTime(window.end)}`).join(", ") || "выходной"}`, callback_data: `day:${row.weekday}` }]);
-  buttons.push([{ text: "➕ Настроить дату / выходной", callback_data: "schedule:override" }]);
-  buttons.push([{ text: "↩️ Главное меню", callback_data: "menu" }]);
-  await sendAdmin(env, chatId, text, { inline_keyboard: buttons });
-}
-
-async function showServices(env, chatId) {
-  const result = await env.DB.prepare("SELECT id, label, duration_minutes, requires_duration, active FROM services ORDER BY sort_order").all();
-  const rows = result.results || [];
-  const buttons = [];
-  for (let index = 0; index < rows.length; index += 2) {
-    buttons.push(rows.slice(index, index + 2).map((service) => ({
-      text: `${service.active ? "✂️" : "⏸"}${service.requires_duration && !Number(service.duration_minutes) ? "⚠️" : ""} ${service.label.slice(0, 17)} · ${Number(service.duration_minutes)}м`,
-      callback_data: `service:${service.id}`,
-    })));
-  }
-  buttons.push([{ text: "↩️ Главное меню", callback_data: "menu" }]);
-  await sendAdmin(env, chatId, "<b>Длительность услуг</b>\nНажмите услугу и укажите длительность в минутах. Для пометки ⚠️ время нужно задать до онлайн-записи. Дополнительным услугам можно оставить 0 мин.", { inline_keyboard: buttons });
-}
-
-async function getBooking(db, id) {
-  return db.prepare("SELECT * FROM appointments WHERE id = ?").bind(id).first();
-}
-
-async function saveAdminState(db, adminId, action, payload) {
-  const expires = Math.floor(Date.now() / 1000) + 600;
-  await db.prepare(`INSERT INTO admin_state (admin_id, action, payload, expires_at) VALUES (?, ?, ?, ?)
-    ON CONFLICT(admin_id) DO UPDATE SET action = excluded.action, payload = excluded.payload, expires_at = excluded.expires_at`)
-    .bind(String(adminId), action, JSON.stringify(payload), expires).run();
-}
-
-async function handleAdminMessage(message, env) {
-  const chatId = message.chat.id;
-  const text = String(message.text || "").trim();
-  const state = await env.DB.prepare("SELECT action, payload, expires_at FROM admin_state WHERE admin_id = ?")
-    .bind(String(env.ADMIN_TELEGRAM_ID)).first();
-
-  if (state && Number(state.expires_at) >= Math.floor(Date.now() / 1000) && !text.startsWith("/")) {
-    const payload = JSON.parse(state.payload || "{}");
-    let complete = false;
-    if (state.action === "weekday") complete = await updateWeekday(env, chatId, Number(payload.weekday), text);
-    else if (state.action === "override") complete = await updateOverride(env, chatId, text);
-    else if (state.action === "service") complete = await updateService(env, chatId, payload.serviceId, text);
-    if (complete) await env.DB.prepare("DELETE FROM admin_state WHERE admin_id = ?").bind(String(env.ADMIN_TELEGRAM_ID)).run();
-    return;
-  }
-
-  if (text === "/start" || text === "/menu") {
-    await sendAdmin(env, chatId, "<b>DZEN · управление записями</b>\nВыберите раздел:", mainMenu());
-  } else if (text === "/bookings") {
-    await showBookings(env, chatId, 0);
-  } else if (text === "/today") {
-    await showBookings(env, chatId, 0, true);
-  } else {
-    await sendAdmin(env, chatId, "Откройте меню кнопкой /menu.", mainMenu());
-  }
-}
-
-function parseWindowsInput(text) {
-  if (/^выходной$/i.test(text.trim())) return [];
-  const parts = text.split(",").map((item) => item.trim()).filter(Boolean);
-  if (!parts.length || parts.length > 4) return null;
-  const windows = [];
-  for (const part of parts) {
-    const match = /^(\d{1,2}:\d{2})\s*[-–]\s*(\d{1,2}:\d{2})$/.exec(part);
-    if (!match) return null;
-    const start = parseTime(match[1].padStart(5, "0"));
-    const end = parseTime(match[2].padStart(5, "0"));
-    if (start < 0 || end <= start || start % SLOT_STEP || end % SLOT_STEP) return null;
-    windows.push({ start, end });
-  }
-  windows.sort((a, b) => a.start - b.start);
-  for (let index = 1; index < windows.length; index += 1) {
-    if (windows[index].start < windows[index - 1].end) return null;
-  }
-  return windows;
-}
-
-async function updateWeekday(env, chatId, weekday, text) {
-  if (!Number.isInteger(weekday) || weekday < 0 || weekday > 6) return false;
-  const windows = parseWindowsInput(text);
-  if (windows === null) {
-    await telegramMessageOnly(env, chatId, `Формат не распознан. Пример: <code>09:00-13:00, 14:00-18:00</code> или <code>выходной</code>. Время — с шагом 15 минут.`);
-    return false;
-  }
-  await env.DB.prepare(`INSERT INTO weekly_schedule (weekday, windows_json) VALUES (?, ?)
-    ON CONFLICT(weekday) DO UPDATE SET windows_json = excluded.windows_json`)
-    .bind(weekday, JSON.stringify(windows)).run();
-  await telegramMessageOnly(env, chatId, `График на <b>${DAY_NAMES[weekday]}</b> обновлён.`, mainMenu());
-  return true;
-}
-
-async function updateOverride(env, chatId, text) {
-  const match = /^(\d{4}-\d{2}-\d{2})\s+(.+)$/.exec(text);
-  if (!match || !isValidDate(match[1])) {
-    await telegramMessageOnly(env, chatId, `Формат: <code>2026-12-25 выходной</code>, <code>2026-12-25 10:00-15:00</code> или <code>2026-12-25 сброс</code>.`);
-    return false;
-  }
-  const [, date, value] = match;
-  if (/^сброс$/i.test(value.trim())) {
-    await env.DB.prepare("DELETE FROM date_overrides WHERE local_date = ?").bind(date).run();
-    await telegramMessageOnly(env, chatId, `Особая настройка на ${formatDate(date)} удалена. Применяется недельный график.`, mainMenu());
-    return true;
-  }
-  const windows = parseWindowsInput(value);
-  if (windows === null) {
-    await telegramMessageOnly(env, chatId, `Не распознал время. Укажите <code>YYYY-MM-DD 10:00-15:00</code> или <code>YYYY-MM-DD выходной</code>.`);
-    return false;
-  }
-  await env.DB.prepare(`INSERT INTO date_overrides (local_date, windows_json, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
-    ON CONFLICT(local_date) DO UPDATE SET windows_json = excluded.windows_json, updated_at = CURRENT_TIMESTAMP`)
-    .bind(date, JSON.stringify(windows)).run();
-  await telegramMessageOnly(env, chatId, `Расписание на ${formatDate(date)} обновлено.`, mainMenu());
-  return true;
-}
-
-async function updateService(env, chatId, serviceId, text) {
-  if (/^выкл$/i.test(text.trim())) {
-    await env.DB.prepare("UPDATE services SET active = 0 WHERE id = ?").bind(serviceId).run();
-    await telegramMessageOnly(env, chatId, "Услуга отключена в онлайн-записи.", mainMenu());
-    return true;
-  }
-  const duration = Number(text);
-  if (!Number.isInteger(duration) || duration < 0 || duration > MAX_BOOKING_MINUTES) {
-    await telegramMessageOnly(env, chatId, "Укажите число минут от 0 до 480 или напишите «выкл».");
-    return false;
-  }
-  const service = await env.DB.prepare("SELECT requires_duration FROM services WHERE id = ?").bind(serviceId).first();
-  const active = duration === 0 && service?.requires_duration ? 0 : 1;
-  await env.DB.prepare("UPDATE services SET duration_minutes = ?, active = ? WHERE id = ?")
-    .bind(duration, active, serviceId).run();
-  await telegramMessageOnly(env, chatId, duration ? `Длительность сохранена: ${duration} мин.` : (active ? "Услуга оставлена без дополнительного времени." : "Услуга отключена в онлайн-записи."), mainMenu());
-  return true;
-}
-
-async function telegramMessageOnly(env, chatId, text, replyMarkup) {
-  await sendAdmin(env, chatId, text, replyMarkup);
-}

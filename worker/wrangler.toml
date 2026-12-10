@@ -10,7 +10,3 @@ migrations_dir = "migrations"
 
 [vars]
 SITE_ORIGIN = "https://ikrut0nardo.github.io"
-ADMIN_TELEGRAM_ID = "8783070286"
-
-[triggers]
-crons = ["*/5 * * * *"]
