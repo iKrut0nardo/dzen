@@ -53,6 +53,35 @@ async function handleRequest(request, env, ctx) {
         ]);
         return json({ ok: true }, 200, corsHeaders);
       }
+      if (url.pathname === "/api/admin/stats" && request.method === "GET") {
+        const from = url.searchParams.get("from") || "";
+        const to = url.searchParams.get("to") || "";
+        if ((from && !isValidDate(from)) || (to && !isValidDate(to)) || (from && to && from > to)) {
+          return json({ error: "Укажите корректный период статистики." }, 400, corsHeaders);
+        }
+        const filters = [];
+        const values = [];
+        if (from) { filters.push("a.local_date >= ?"); values.push(from); }
+        if (to) { filters.push("a.local_date <= ?"); values.push(to); }
+        const where = filters.length ? `WHERE ${filters.join(" AND ")}` : "";
+        const [summary, clients, services] = await Promise.all([
+          env.DB.prepare(`SELECT COUNT(*) AS bookings, COUNT(DISTINCT a.phone) AS customers,
+            COALESCE(SUM(json_array_length(a.services_json)), 0) AS service_orders,
+            COALESCE(SUM(a.total_price_byn), 0) AS revenue
+            FROM appointments a ${where}`).bind(...values).first(),
+          env.DB.prepare(`SELECT MAX(a.client_name) AS name, a.phone,
+            COUNT(*) AS bookings, COALESCE(SUM(json_array_length(a.services_json)), 0) AS service_orders,
+            COALESCE(SUM(a.total_price_byn), 0) AS spent, MAX(a.local_date) AS last_visit
+            FROM appointments a ${where} GROUP BY a.phone
+            ORDER BY bookings DESC, spent DESC, name COLLATE NOCASE LIMIT 1000`).bind(...values).all(),
+          env.DB.prepare(`SELECT json_extract(item.value, '$.id') AS id,
+            json_extract(item.value, '$.label') AS label, COUNT(*) AS orders,
+            COALESCE(SUM(CAST(json_extract(item.value, '$.price') AS INTEGER)), 0) AS revenue
+            FROM appointments a, json_each(a.services_json) AS item ${where}
+            GROUP BY id, label ORDER BY orders DESC, revenue DESC, label COLLATE NOCASE`).bind(...values).all(),
+        ]);
+        return json({ summary: summary || { bookings: 0, customers: 0, service_orders: 0, revenue: 0 }, clients: clients.results || [], services: services.results || [] }, 200, corsHeaders);
+      }
       if (url.pathname === "/api/admin/schedule" && request.method === "GET") {
         const [weekly, overrides] = await Promise.all([
           env.DB.prepare("SELECT weekday, windows_json FROM weekly_schedule ORDER BY weekday").all(),
