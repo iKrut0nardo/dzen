@@ -85,7 +85,8 @@ async function handleRequest(request, env, ctx) {
             json_extract(item.value, '$.label') AS label, COUNT(*) AS orders,
             COALESCE(SUM(CAST(json_extract(item.value, '$.price') AS INTEGER)), 0) AS revenue
             FROM appointments a, json_each(a.services_json) AS item ${where}
-            GROUP BY id, label ORDER BY orders DESC, revenue DESC, label COLLATE NOCASE`).bind(...values).all(),
+            GROUP BY json_extract(item.value, '$.id'), json_extract(item.value, '$.label')
+            ORDER BY orders DESC, revenue DESC, label COLLATE NOCASE`).bind(...values).all(),
         ]);
         return json({ summary: summary || { bookings: 0, customers: 0, service_orders: 0, revenue: 0 }, clients: clients.results || [], services: services.results || [] }, 200, corsHeaders);
       }
